@@ -323,7 +323,172 @@ class KAsyncConcat extends KJobHandlerWorker
 			kFile::unlink($concatStr);
 		}
 		
+		/*
+		 * Fix accumulated audio encoder delay (AAC priming samples).
+		 * Each AAC transcoding adds ~48msec of silence at the beginning of the audio.
+		 * After multiple transcodings (clip, stitch, convert), this accumulates
+		 * to a noticeable lip-sync delay (150-200msec becomes visible).
+		 * Detect and trim the excess silence by comparing source vs output.
+		 */
+		if($rv == 0 && isset($audioParamStr) && count($filesArr) > 0)
+		{
+			$fixEncoderDelay = !isset(KBatchBase::$taskConfig->params->fixAudioEncoderDelay) || KBatchBase::$taskConfig->params->fixAudioEncoderDelay;
+			if($fixEncoderDelay)
+			{
+				$this->fixAudioEncoderDelay($ffmpegBin, $filesArr[0], $outFilename);
+			}
+		}
+		
 		return ($rv == 0) ? true : false;
+	}
+	
+	/**
+	 * Detect and fix accumulated audio encoder delay (AAC priming samples)
+	 * that causes lip-sync issues after multiple transcodings.
+	 * Each AAC transcoding adds ~48msec of silence at the start.
+	 * This method detects the excess by comparing the first silence duration
+	 * in the source file vs the concat output, and trims the difference.
+	 *
+	 * @param string $ffmpegBin Path to ffmpeg binary
+	 * @param string $firstSourceFile Path to the first source file (reference)
+	 * @param string $outFilename Path to the concatenated output file
+	 * @return bool true if fix was applied
+	 */
+	protected function fixAudioEncoderDelay($ffmpegBin, $firstSourceFile, $outFilename)
+	{
+		$minDelayThreshold = 0.020; // 20msec - below this is imperceptible
+		$maxDelayThreshold = 0.500; // 500msec - above this is likely a different issue
+		$noiseLevel = '-30dB';
+		$minSilenceDuration = 0.01; // 10msec minimum silence block to detect
+		
+		$sourceFirstSilenceEnd = $this->detectFirstSilenceEnd($ffmpegBin, $firstSourceFile, $noiseLevel, $minSilenceDuration);
+		if($sourceFirstSilenceEnd === null)
+		{
+			KalturaLog::info("fixAudioEncoderDelay: No silence detected in source [$firstSourceFile], skipping");
+			return false;
+		}
+		
+		$outputFirstSilenceEnd = $this->detectFirstSilenceEnd($ffmpegBin, $outFilename, $noiseLevel, $minSilenceDuration);
+		if($outputFirstSilenceEnd === null)
+		{
+			KalturaLog::info("fixAudioEncoderDelay: No silence detected in output [$outFilename], skipping");
+			return false;
+		}
+		
+		$excessDelay = $outputFirstSilenceEnd - $sourceFirstSilenceEnd;
+		KalturaLog::info("fixAudioEncoderDelay: source silence end [$sourceFirstSilenceEnd], output silence end [$outputFirstSilenceEnd], excess delay [$excessDelay]");
+		
+		if($excessDelay < $minDelayThreshold)
+		{
+			KalturaLog::info("fixAudioEncoderDelay: Excess [$excessDelay] below threshold [$minDelayThreshold], skipping");
+			return false;
+		}
+		
+		if($excessDelay > $maxDelayThreshold)
+		{
+			KalturaLog::warning("fixAudioEncoderDelay: Excess [$excessDelay] above max threshold [$maxDelayThreshold], skipping");
+			return false;
+		}
+		
+		return $this->trimAudioEncoderDelay($ffmpegBin, $outFilename, $sourceFirstSilenceEnd, $outputFirstSilenceEnd);
+	}
+	
+	/**
+	 * Detect the end time of the first silence block in a media file
+	 * using ffmpeg silencedetect filter.
+	 *
+	 * @param string $ffmpegBin Path to ffmpeg binary
+	 * @param string $filePath Path to the media file
+	 * @param string $noiseLevel Noise threshold for silence detection (e.g. '-30dB')
+	 * @param float $minDuration Minimum silence duration to detect (seconds)
+	 * @return float|null First silence end time in seconds, or null if not detected
+	 */
+	protected function detectFirstSilenceEnd($ffmpegBin, $filePath, $noiseLevel = '-30dB', $minDuration = 0.01)
+	{
+		$filePath = kFile::realPath($filePath);
+		// Only analyze the first 30 seconds to keep detection fast
+		$cmdStr = "$ffmpegBin -t 30 -i \"$filePath\" -af silencedetect=noise=$noiseLevel:d=$minDuration -vn -f null - 2>&1";
+		
+		KalturaLog::debug("detectFirstSilenceEnd: cmd [$cmdStr]");
+		exec($cmdStr, $outputArr, $rv);
+		
+		if($rv != 0)
+		{
+			KalturaLog::warning("detectFirstSilenceEnd: command failed rv [$rv] for [$filePath]");
+			return null;
+		}
+		
+		// Find the first silence_end in the output
+		foreach($outputArr as $line)
+		{
+			if(preg_match('/silence_end:\s*([\d.]+)/', $line, $matches))
+			{
+				$silenceEnd = floatval($matches[1]);
+				KalturaLog::info("detectFirstSilenceEnd: first silence end [$silenceEnd] in [$filePath]");
+				return $silenceEnd;
+			}
+		}
+		
+		KalturaLog::info("detectFirstSilenceEnd: no silence_end found in output for [$filePath]");
+		return null;
+	}
+	
+	/**
+	 * Trim accumulated audio encoder delay from the output file.
+	 * Removes the excess silence between sourceEnd and outputEnd from the audio track,
+	 * keeping the video track unchanged (copy).
+	 *
+	 * @param string $ffmpegBin Path to ffmpeg binary
+	 * @param string $outFilename Path to the output file (will be replaced in-place)
+	 * @param float $sourceFirstSilenceEnd Reference silence end from source
+	 * @param float $outputFirstSilenceEnd Actual silence end in the output (longer due to encoder delay)
+	 * @return bool true if successfully trimmed
+	 */
+	protected function trimAudioEncoderDelay($ffmpegBin, $outFilename, $sourceFirstSilenceEnd, $outputFirstSilenceEnd)
+	{
+		$outFilename = kFile::realPath($outFilename);
+		$tempFixedFile = $outFilename . ".audiofixed.mp4";
+		
+		/*
+		 * Build a filter that:
+		 * 1. Takes audio from 0 to sourceFirstSilenceEnd (original silence)
+		 * 2. Skips the encoder-added silence (sourceFirstSilenceEnd to outputFirstSilenceEnd)
+		 * 3. Takes the rest of the audio from outputFirstSilenceEnd onwards
+		 * 4. Concatenates the two parts
+		 */
+		$filterComplex = "[0:a]atrim=start=0:end=$sourceFirstSilenceEnd,asetpts=PTS-STARTPTS[a1];"
+			. "[0:a]atrim=start=$outputFirstSilenceEnd,asetpts=PTS-STARTPTS[a2];"
+			. "[a1][a2]concat=n=2:v=0:a=1[outa]";
+		
+		$cmdStr = "$ffmpegBin -i \"$outFilename\" "
+			. "-filter_complex \"$filterComplex\" "
+			. "-map \"[outa]\" -map 0:v -c:v copy -c:a aac "
+			. "-avoid_negative_ts make_zero "
+			. "-y \"$tempFixedFile\" 2>&1";
+		
+		KalturaLog::info("trimAudioEncoderDelay: cmd [$cmdStr]");
+		$output = system($cmdStr, $rv);
+		
+		if($rv != 0)
+		{
+			KalturaLog::warning("trimAudioEncoderDelay: fix command failed rv [$rv]");
+			if(kFile::checkFileExists($tempFixedFile))
+			{
+				kFile::unlink($tempFixedFile);
+			}
+			return false;
+		}
+		
+		if(!kFile::checkFileExists($tempFixedFile) || kFile::fileSize($tempFixedFile) == 0)
+		{
+			KalturaLog::warning("trimAudioEncoderDelay: fixed file missing or empty");
+			return false;
+		}
+		
+		// Replace original output with the fixed version
+		kFile::moveFile($tempFixedFile, $outFilename, true);
+		KalturaLog::info("trimAudioEncoderDelay: Successfully fixed audio encoder delay");
+		return true;
 	}
 	
 	protected function concatFilesArr($filesArr, $outFileName)
