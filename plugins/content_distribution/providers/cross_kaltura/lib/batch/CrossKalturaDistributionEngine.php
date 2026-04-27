@@ -1016,38 +1016,35 @@ class CrossKalturaDistributionEngine extends DistributionEngine implements
 		}
 		$targetMetadataClient = KalturaMetadataClientPlugin::get($this->targetClient);
 
-		// list existing metadata on target entry to detect manually added metadata
+		// before adding metadata, check if it was manually created on the target entry
 		$distributedMetadataMap = empty($jobData->providerData->distributedMetadata) ? array() : unserialize($jobData->providerData->distributedMetadata);
-		try
+		foreach ($targetObjects->metadataObjects as $sourceObjectId => $metadataObj)
 		{
-			$metadataFilter = new KalturaMetadataFilter();
-			$metadataFilter->metadataObjectTypeEqual = KalturaMetadataObjectType::ENTRY;
-			$metadataFilter->objectIdEqual = $targetEntryId;
-			$existingMetadataList = $targetMetadataClient->metadata->listAction($metadataFilter);
-			$existingMetadataByProfile = array();
-			if ($existingMetadataList->objects)
+			if (!isset($distributedMetadataMap[$sourceObjectId]))
 			{
-				foreach ($existingMetadataList->objects as $existingMetadata)
+				try
 				{
-					$existingMetadataByProfile[$existingMetadata->metadataProfileId] = $existingMetadata->id;
+					$metadataFilter = new KalturaMetadataFilter();
+					$metadataFilter->metadataObjectTypeEqual = KalturaMetadataObjectType::ENTRY;
+					$metadataFilter->objectIdEqual = $targetEntryId;
+					$metadataFilter->metadataProfileIdEqual = $metadataObj->metadataProfileId;
+					$existingMetadataList = $targetMetadataClient->metadata->listAction($metadataFilter);
+					if ($existingMetadataList->totalCount > 0)
+					{
+						$existingMetadataId = $existingMetadataList->objects[0]->id;
+						KalturaLog::info('Metadata for profile ['.$metadataObj->metadataProfileId.'] already exists on target entry with id ['.$existingMetadataId.'] - will update instead of add');
+						$distributedMetadataMap[$sourceObjectId] = array(
+							self::DISTRIBUTED_INFO_TARGET_ID => $existingMetadataId,
+						);
+					}
+				}
+				catch (Exception $e)
+				{
+					KalturaLog::warning('Could not check existing metadata for profile ['.$metadataObj->metadataProfileId.'] on target entry - '.$e->getMessage());
 				}
 			}
-			foreach ($targetObjects->metadataObjects as $sourceObjectId => $metadataObj)
-			{
-				if (!isset($distributedMetadataMap[$sourceObjectId]) && isset($existingMetadataByProfile[$metadataObj->metadataProfileId]))
-				{
-					KalturaLog::info('Metadata for profile ['.$metadataObj->metadataProfileId.'] already exists on target entry with id ['.$existingMetadataByProfile[$metadataObj->metadataProfileId].'] - will update instead of add');
-					$distributedMetadataMap[$sourceObjectId] = array(
-						self::DISTRIBUTED_INFO_TARGET_ID => $existingMetadataByProfile[$metadataObj->metadataProfileId],
-					);
-				}
-			}
-			$jobData->providerData->distributedMetadata = serialize($distributedMetadataMap);
 		}
-		catch (Exception $e)
-		{
-			KalturaLog::warning('Could not list existing metadata on target entry - '.$e->getMessage());
-		}
+		$jobData->providerData->distributedMetadata = serialize($distributedMetadataMap);
 
 		$syncedObjects->metadataObjects = $this->syncTargetEntryObjects(
 			$targetMetadataClient->metadata,
