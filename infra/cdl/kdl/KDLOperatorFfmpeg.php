@@ -285,6 +285,8 @@ $con = $target->_container;
 		else {
 			$cmdStr.= $clipStr;
 		}
+
+		$cmdStr.= " -avoid_negative_ts make_zero";
 		
 		return $cmdStr;
 	}
