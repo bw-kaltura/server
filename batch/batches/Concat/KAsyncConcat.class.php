@@ -285,7 +285,7 @@ class KAsyncConcat extends KJobHandlerWorker
 			if(isset($mi->audioFormat) && $mi->audioFormat=="aac")
 				$audioParamStr = "-c:a copy";
 			else
-				$audioParamStr = "-c:a libfdk_aac";
+				$audioParamStr = "-c:a libfdk_aac -af aresample=async=1";
 			$audioParamStr.= " -bsf:a aac_adtstoasc";
 			$audioParamStr.= " -map a ";
 		}
@@ -313,7 +313,7 @@ class KAsyncConcat extends KJobHandlerWorker
 			
 			$cmdStr .= "$probeSizeAndAnalyzeDurationStr -i $concatStr $videoParamStr $audioParamStr";
 		}
-		$cmdStr .= " $clipStr -f mp4 -y $outFilename 2>&1";
+		$cmdStr .= " $clipStr -avoid_negative_ts make_zero -f mp4 -y $outFilename 2>&1";
 	
 		KalturaLog::debug("Executing [$cmdStr]");
 		$output = system($cmdStr, $rv);

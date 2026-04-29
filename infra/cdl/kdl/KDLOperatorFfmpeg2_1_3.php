@@ -111,6 +111,8 @@ class KDLOperatorFfmpeg2_1_3 extends KDLOperatorFfmpeg1_1_1 {
 		}
 
 		$cmdStr.= $durStr;
+
+		$cmdStr.= " -avoid_negative_ts make_zero";
 		
 		return $cmdStr;
 	}
