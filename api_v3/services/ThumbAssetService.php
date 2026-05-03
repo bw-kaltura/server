@@ -999,11 +999,50 @@ class ThumbAssetService extends KalturaAssetService
 		if (!$entry)
 			throw new KalturaAPIException(KalturaErrors::ENTRY_ID_NOT_FOUND, $thumbAssetDb->getEntryId());
 			
-		
+		$this->deleteEntryFileSyncsLinkedToAsset($thumbAssetDb, $entry);
 		
 		$thumbAssetDb->setStatus(thumbAsset::ASSET_STATUS_DELETED);
 		$thumbAssetDb->setDeletedAt(time());
 		$thumbAssetDb->save();
+	}
+	
+	/**
+	 * Delete entry-level file syncs that are linked to the given thumb asset's file syncs.
+	 * This must be called before the thumb asset is soft-deleted, to prevent
+	 * convertLinksToFiles from preserving the entry file sync as an independent file.
+	 *
+	 * @param thumbAsset $thumbAsset
+	 * @param entry $entry
+	 */
+	protected function deleteEntryFileSyncsLinkedToAsset(thumbAsset $thumbAsset, entry $entry)
+	{
+		$thumbSyncKey = $thumbAsset->getSyncKey(asset::FILE_SYNC_ASSET_SUB_TYPE_ASSET);
+		$c = FileSyncPeer::getCriteriaForFileSyncKey($thumbSyncKey);
+		$thumbFileSyncs = FileSyncPeer::doSelect($c);
+		
+		if (!$thumbFileSyncs)
+		{
+			return;
+		}
+		
+		$thumbFileSyncIds = array();
+		foreach ($thumbFileSyncs as $thumbFileSync)
+		{
+			$thumbFileSyncIds[] = $thumbFileSync->getId();
+		}
+		
+		$entryC = new Criteria();
+		$entryC->add(FileSyncPeer::OBJECT_TYPE, FileSyncObjectType::ENTRY);
+		$entryC->add(FileSyncPeer::OBJECT_ID, $entry->getId());
+		$entryC->add(FileSyncPeer::OBJECT_SUB_TYPE, kEntryFileSyncSubType::THUMB);
+		$entryC->add(FileSyncPeer::LINKED_ID, $thumbFileSyncIds, Criteria::IN);
+		
+		$entryFileSyncs = FileSyncPeer::doSelect($entryC);
+		foreach ($entryFileSyncs as $entryFileSync)
+		{
+			$key = kFileSyncUtils::getKeyForFileSync($entryFileSync);
+			kFileSyncUtils::deleteSyncFileForKey($key);
+		}
 	}
 	
 	/**
